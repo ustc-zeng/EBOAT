@@ -1,0 +1,303 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>EBOAT: Error-Bounded Adaptive Tessellation of Singularities for Real-Time Catmull-Clark Subdivision Surfaces Rendering</title>
+<meta name="description" content="EBOAT: a memory-efficient and error-bounded tessellation method of singularities for Catmull-Clark subdivision surfaces, presented at Eurographics 2026.">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<div class="container">
+
+  <!-- ================= Header ================= -->
+  <header>
+    <div class="venue">EUROGRAPHICS 2026 / Computer Graphics Forum, Volume 45 (2026), Number 2</div>
+    <h1 class="paper-title">EBOAT: Error-Bounded Adaptive Tessellation of Singularities for<br>Real-Time Catmull-Clark Subdivision Surfaces Rendering</h1>
+
+    <div class="authors">
+      <span class="author"><a href="#">Yajun Zeng</a><sup>1</sup></span>,
+      <span class="author"><a href="#">Yang Lu</a><sup>2</sup></span>,
+      <span class="author"><a href="#">Cong Chen</a><sup>2</sup></span>,
+      <span class="author"><a href="#">Ruicheng Xiong</a><sup>1</sup></span>,
+      <span class="author"><a href="http://staff.ustc.edu.cn/~lgliu/">Ligang Liu</a><sup>2,*</sup></span>
+    </div>
+
+    <div class="affiliations">
+      <sup>1</sup> University of Science and Technology of China &nbsp;&nbsp;
+      <sup>2</sup> Sheyun Technology<br>
+      <sup>*</sup> Corresponding author
+    </div>
+  </header>
+
+  <!-- ================= Teaser ================= -->
+  <section class="teaser">
+    <img src="images/teaser.png" alt="EBOAT teaser: T-rex model with extraordinary rings highlighted under tolerances 0.001 and 0.0001">
+    <p class="caption">
+      <b>Figure 1.</b> EBOAT converts singularities in the control mesh into <i>extraordinary rings</i> via a GPU-friendly representation (left, red box: a
+      ring with valence 5). At runtime each ring is subdivided to an adaptive depth, and its innermost 1-ring limit surface is approximated by bi-cubic
+      Bézier patches. With tolerances of 0.001 and 0.0001 times the bounding-box size (middle, right), the same ring is subdivided to different depths
+      while the resulting mesh stays within the prescribed error.
+    </p>
+  </section>
+
+  <!-- ================= Abstract ================= -->
+  <section>
+    <h2>Abstract</h2>
+    <p>
+      Tessellation is critical for real-time rendering of Catmull-Clark subdivision (CCS) surfaces, with control mesh singularities posing a major challenge.
+      Prior works typically pre-subdivide singular regions to a fixed depth offline to facilitate efficient runtime tessellation, yet this practice fails to
+      meet view-dependent error requirements for high-fidelity rendering &mdash; especially at pixel-level accuracy. Hence, we present <b>EBOAT</b>, a novel
+      direct-evaluation tessellation method that integrates memory-efficient feature-adaptive subdivision via a connectivity-elided representation for
+      singularities, along with a two-phase error control strategy and improved subdivision depth estimation built upon it. With a uniform tessellation level
+      of 64, EBOAT achieves a 3.8&times;&ndash;4.7&times; speedup over OpenSubdiv, without relying on fixed-depth pre-subdivision. Compared to state-of-the-art
+      breadth-first subdivision, it yields a 4.2&times;&ndash;7.1&times; speedup while providing more accurate sampling. To further demonstrate its
+      effectiveness, we implement a pixel-accurate CCS surface rendering pipeline with EBOAT fully integrated, and provide an in-depth evaluation of rendering
+      quality.
+    </p>
+  </section>
+
+  <!-- ================= Story / Background ================= -->
+  <section>
+    <h2>Background &amp; Motivation</h2>
+
+    <p>
+      <b>Why CCS surfaces?</b> Catmull-Clark subdivision (CCS) surfaces are widely adopted in film production, industrial design, and game rendering for
+      their ability to represent precise and organic shapes from coarse quad control meshes. Real-time rendering of CCS surfaces requires converting them
+      into triangle meshes through <i>tessellation</i>, ideally with strict view-dependent error bounds — for example, at pixel-level accuracy.
+    </p>
+
+    <p>
+      <b>The bottleneck: singularities.</b> Most quads on a CCS control mesh are <i>regular</i> (a) and can be evaluated as bi-cubic B-splines directly.
+      However, every quad surrounding an extraordinary vertex, hard crease or boundary is <i>singular</i> (b): its limit surface is defined by an infinite
+      sequence of recursive subdivisions and has no closed-form polynomial representation. EBOAT processes each such case as an <i>extraordinary ring</i> —
+      the singular vertex together with its one-ring of quads.
+    </p>
+
+    <figure class="story-fig">
+      <img src="images/fig2_cases.png" alt="Regular and singular cases on the CCS control mesh">
+      <figcaption>
+        <b>Figure 2.</b> During preprocessing, regular cases (a) and typical singular cases referred to as <i>extraordinary rings</i> (b) are kept; other
+        configurations are converted into one of these canonical forms. Thick blue lines indicate semi-sharp creases, thick red lines hard creases or
+        boundaries.
+      </figcaption>
+    </figure>
+
+    <p>
+      <b>Why prior solutions fall short.</b> Singularities contribute up to <b>48%–88%</b> of the total rendering time on common CCS models under uniform
+      subdivision in OpenSubdiv. To accelerate runtime, industry-standard pipelines such as OpenSubdiv pre-subdivide each singular region offline to a
+      <i>fixed</i> depth and store stencil tables. This works for moderate tolerances but breaks down for pixel-accurate rendering: when the camera zooms
+      in, the required depth can grow arbitrarily, and the stencil construction cost is orders of magnitude higher than the actual tessellation. Conversely,
+      breadth-first subdivision methods globally subdivide the whole mesh and produce excessive over-tessellation.
+    </p>
+
+    <p>
+      <b>Goal.</b> We seek an <i>on-the-fly</i> tessellation framework that (i) handles singularities at <b>arbitrary</b> subdivision depths in real time,
+      (ii) provides a <b>strict, view-dependent error bound</b>, and (iii) is GPU-friendly enough to be embedded in a modern Mesh-Shader pipeline.
+    </p>
+  </section>
+
+  <!-- ================= Method ================= -->
+  <section>
+    <h2>Method</h2>
+
+    <p>
+      EBOAT decomposes the singular regions of the CCS surface into <i>extraordinary rings</i> &mdash; the central singular vertex together with its
+      one-ring of quads. At runtime each ring is processed by the four-stage pipeline below.
+    </p>
+
+    <div class="figure-pair">
+      <figure>
+        <img src="images/fig3_pipeline.png" alt="Singularity processing pipeline">
+        <figcaption>
+          <b>Figure 3.</b> Singularity processing. (a) Depth estimation. (b) CER-based feature-adaptive subdivision. (c) Approximate the innermost 1-ring
+          limit surface by bi-cubic Bézier patches. (d) Tessellate within the prescribed tolerance.
+        </figcaption>
+      </figure>
+      <figure>
+        <img src="images/fig4_cer.png" alt="Connectivity-elided representation as a ring buffer">
+        <figcaption>
+          <b>Figure 4.</b> CER of an extraordinary ring (valence <i>n</i>=5, totaling 6<i>n</i>+1 vertices). Vertices live in a ring buffer in shared
+          memory; <i>recover</i> and <i>locate</i> reconstruct adjacency on-the-fly with bitwise / arithmetic instructions, packed into a single
+          <code>uint32_t</code>.
+        </figcaption>
+      </figure>
+    </div>
+
+    <h3>1. Two-phase error control</h3>
+    <p>
+      A user-specified tolerance <i>ε</i> is split into two parts, <i>ηε</i> and <i>(1−η)ε</i>. The first phase performs feature-adaptive subdivision
+      (FAS) until the bi-cubic Bézier approximation of the innermost 1-ring is within <i>ηε</i> of the limit surface. The second phase tessellates those
+      Bézier patches within <i>(1−η)ε</i>. By offloading part of the geometric error to the cheap Bézier-evaluation stage (which we accelerate with
+      Tensor Cores), the required subdivision depth is significantly reduced and the resulting mesh stays within <i>ε</i>.
+    </p>
+
+    <h3>2. Tighter depth estimation</h3>
+    <p>
+      Earlier work bounds <i>‖limit − control‖</i>, but EBOAT bounds <i>‖limit − Bézier‖</i> directly &mdash; a tighter quantity that converges at the same
+      asymptotic rate but with a much smaller constant. The closed-form bound is
+      <i>dist(x, x̂<sub>m</sub>) ≤ c<sub>m</sub>‖Q<sub>0</sub>‖<sub>∞</sub></i>, where the coefficients <i>c<sub>m</sub></i> depend only on the valence
+      and depth and can be precomputed. The result is the lowest depth among compared methods at negligible runtime cost.
+    </p>
+
+    <h3>3. Connectivity-Elided Representation (CER) for FAS</h3>
+    <p>
+      The dominant cost of on-the-fly FAS is global memory traffic for connectivity. EBOAT eliminates this overhead with a Connectivity-Elided
+      Representation (Figure 4 above): vertices of an extraordinary ring are stored in a plain ring buffer in GPU shared memory, and adjacency is
+      reconstructed on-the-fly from vertex indices via lightweight ALU <i>recover</i> / <i>locate</i> operators packed into a single <code>uint32_t</code>.
+      Each ring is dispatched to a single GPU warp, executes its complete FAS process to the estimated depth entirely within shared memory, and writes
+      only the final sub-patches back to device memory. The result: <b>7×–14× speedup over [NLMD12]</b> and substantial gains over sparse-matrix FAS [MWS*20].
+    </p>
+
+    <h3>4. Pixel-accurate CCS rendering pipeline</h3>
+    <p>
+      EBOAT is integrated into a CUDA-to-Mesh-Shader pipeline. Singularity processing runs in CUDA; regular patches and Bézier-approximated rings are
+      tessellated directly inside Mesh Shaders under view-dependent error control, then shaded using Blinn-Phong at 1920×1080. Pixel-accurate sampling is
+      combined with an improved image-space crack-filling step that adds an occlusion criterion to suppress the false positives produced by [XLC*23].
+    </p>
+  </section>
+
+  <!-- ================= Results ================= -->
+  <section>
+    <h2>Results</h2>
+
+    <h3>Tighter depth and faithful error bounds</h3>
+    <p>
+      Compared to [HW07b], [HDW08] and [PW09], EBOAT yields the smallest estimated subdivision depth across all six test models at a target tolerance of
+      0.005× the bounding-box size, while keeping the estimation cost itself negligible (Figure 5). On the Big Guy model, the empirical Hausdorff distance
+      to a reference depth-7 mesh is <b>0.0067</b> at <i>ε</i>=0.01 and <b>0.00078</b> at <i>ε</i>=0.001 (Figure 6) — the prescribed tolerance is faithfully
+      respected.
+    </p>
+
+    <div class="figure-pair">
+      <figure>
+        <img src="images/fig6_depth.png" alt="Average estimated depth and time consumption">
+        <figcaption>
+          <b>Figure 5.</b> Average estimated depths and estimation time of [HW07b], [HDW08], [PW09] and our method, with the tolerance set to 0.005× the
+          minimal bounding-box length.
+        </figcaption>
+      </figure>
+      <figure>
+        <img src="images/fig9_errmap.png" alt="Hausdorff error maps under two tolerances">
+        <figcaption>
+          <b>Figure 6.</b> Per-vertex Hausdorff distance color-mapped onto the surface. (a) <i>ε</i>=0.01: max 0.0067. (b) <i>ε</i>=0.001: max 0.00078.
+        </figcaption>
+      </figure>
+    </div>
+
+    <h3>Frame-time speedup</h3>
+    <p>
+      We benchmark EBOAT against OpenSubdiv [Pixar25], SLAK [MWS*20], HalfEdge-Subd [DV21] and Edge-Friend [KOCM23] under uniform tessellation levels
+      <i>p</i>=16, 32, 64 and under pixel-accurate adaptive tessellation, on RTX 5070 Ti and RTX 4070 Super. EBOAT is consistently the fastest, and its
+      memory-efficient design pays off most under high GPU pressure (large <i>p</i> or complex models).
+    </p>
+
+    <figure class="result-fig wide">
+      <img src="images/fig7_frames.png" alt="Average frame times across uniform and pixel-accurate tessellation modes on two GPUs">
+      <figcaption>
+        <b>Figure 7.</b> Average frame times (ms) on RTX 5070 Ti (top row) and RTX 4070 Super (bottom row), for uniform tessellation at levels 16/32/64
+        and for pixel-accurate adaptive tessellation. Each bar comprises CUDA-based adaptive tessellation and Vulkan Mesh-Shader Blinn-Phong shading.
+      </figcaption>
+    </figure>
+
+    <p><b>Headline numbers:</b></p>
+    <ul>
+      <li><b>3.8×–4.7×</b> speedup over <b>OpenSubdiv</b> at uniform level 64 on the tessellation of singularities.</li>
+      <li><b>4.2×–7.1×</b> speedup over breadth-first subdivision <b>[KOCM23]</b> at <i>p</i>=64.</li>
+      <li><b>7×–14×</b> speedup over the FAS implementation of <b>[NLMD12]</b> on raw FAS workload.</li>
+    </ul>
+
+    <h3>Stage breakdown &amp; rendering quality</h3>
+    <p>
+      With EBOAT integrated, tessellation of singularities is no longer a bottleneck: rasterization (RAS) and shading (SHD) dominate the per-frame cost
+      (Figure 8). Pure isolation-based crack detection (as used in [XLC*23]) misclassifies many isolated pixels on extremely small patches as cracks. EBOAT
+      augments isolation with an <i>occlusion</i> criterion, eliminating false positives and producing visibly smoother shading on dense patch regions of
+      the T-Rex (Figure 9).
+    </p>
+
+    <div class="figure-pair">
+      <figure>
+        <img src="images/fig8_breakdown.png" alt="Per-stage frame time breakdown for pixel-accurate and uniform rendering">
+        <figcaption>
+          <b>Figure 8.</b> Frame-time breakdown per stage. (a) Pixel-accurate rendering. (b) Uniform rendering at level 64. Stages: tessellation of regular
+          patches (TES_R) and singularities (TES_S), rasterization (RAS), shading (SHD) and crack-filling (CRK).
+        </figcaption>
+      </figure>
+      <figure>
+        <img src="images/fig11_trex.png" alt="T-Rex pixel-accurate rendering: crack detection and crack filling">
+        <figcaption>
+          <b>Figure 9.</b> Pixel-accurate rendering of the T-Rex under two crack-filling algorithms. Top-left: patch IDs visualized with distinct colors.
+          Right: comparison between [XLC*23] and ours under crack detection and crack filling. Our occlusion-aware criterion produces noticeably smoother
+          shading.
+        </figcaption>
+      </figure>
+    </div>
+  </section>
+
+  <!-- ================= Downloads ================= -->
+  <section>
+    <h2>Downloads</h2>
+    <table class="downloads">
+      <tr>
+        <td><a href="https://doi.org/10.1111/cgf70346">Paper</a> (Eurographics Digital Library, DOI: 10.1111/cgf70346)</td>
+      </tr>
+      <tr>
+        <td><a href="https://doi.org/10.1111/cgf70346">Supplementary material</a> (Eurographics Digital Library)</td>
+      </tr>
+      <tr>
+        <td><a href="https://doi.org/10.1111/cgf70346">Video</a> (Eurographics Digital Library)</td>
+      </tr>
+      <tr>
+        <td>Slides (coming soon)</td>
+      </tr>
+      <tr>
+        <td>Code (coming soon)</td>
+      </tr>
+    </table>
+  </section>
+
+  <!-- ================= BibTeX ================= -->
+  <section>
+    <h2>BibTeX</h2>
+<pre class="bibtex">@article{Zeng2026EBOAT,
+  author    = {Zeng, Yajun and Lu, Yang and Chen, Cong and Xiong, Ruicheng and Liu, Ligang},
+  title     = {{EBOAT}: Error-Bounded Adaptive Tessellation of Singularities for
+               Real-Time {Catmull-Clark} Subdivision Surfaces Rendering},
+  journal   = {Computer Graphics Forum},
+  volume    = {45},
+  number    = {2},
+  year      = {2026},
+  doi       = {10.1111/cgf70346},
+  publisher = {Wiley}
+}</pre>
+  </section>
+
+  <!-- ================= Related Work ================= -->
+  <section>
+    <h2>Related Work from Our Group</h2>
+    <ul class="related">
+      <li><a href="https://staff.ustc.edu.cn/~lgliu/Projects/2025_WATER/index.html"><b>WATER</b></a>: Watertight Tessellation for Real-Time Pixel-Accurate Rendering of Large-Scale Surfaces. <i>Computer Graphics Forum</i>, 44(6), 2025.</li>
+      <li><a href="https://staff.ustc.edu.cn/~lgliu/Projects/2023_ETER/index.html"><b>ETER</b></a>: Elastic Tessellation for Real-Time Pixel-Accurate Rendering of Large-Scale NURBS Models. <i>ACM Transactions on Graphics</i>, 42(4), 2023.</li>
+    </ul>
+  </section>
+
+  <!-- ================= Acknowledgements ================= -->
+  <section>
+    <h2>Acknowledgements</h2>
+    <p>
+      We gratefully acknowledge Jonathan Dupuy for providing the Catmull-Clark Subdivision surface models. We also thank the anonymous reviewers for their
+      constructive comments and valuable suggestions. This work is supported by the National Key R&amp;D Program of China (2022YFB3303400) and the National
+      Natural Science Foundation of China (62025207).
+    </p>
+  </section>
+
+  <!-- ================= Footer ================= -->
+  <footer>
+    <p>&copy; 2026 The Authors. Computer Graphics Forum &copy; 2026 Eurographics &mdash; The European Association for Computer Graphics and John Wiley &amp; Sons Ltd.</p>
+  </footer>
+
+</div>
+
+</body>
+</html>
